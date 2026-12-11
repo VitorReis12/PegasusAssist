@@ -58,6 +58,10 @@ class HudCanvas(QWidget):
         self.speaking = False
         self.state    = "INITIALISING"
         self._assistant_name = assistant_name
+        # Other canvases that show the same face (the compact window's). They are
+        # fed by this one — audio level, lip-sync, state — so whatever talks to
+        # the HUD needs to know nothing about them. See add_mirror().
+        self._mirrors: list = []
 
         # The holographic head that fills the HUD. If it could not be imported
         # we fall back to the old glowing core so the panel is never empty.
@@ -134,8 +138,15 @@ class HudCanvas(QWidget):
         self._tmr.timeout.connect(self._step)
         self._tmr.start(16)
 
+    def add_mirror(self, other: "HudCanvas") -> None:
+        """Show this canvas's face on another one too (gui/compact.py)."""
+        if other is not self and other not in self._mirrors:
+            self._mirrors.append(other)
+
     def glance(self, dx: float, dy: float, hold: float = 1.1) -> None:
         """Ask the avatar to look somewhere for a moment (see HoloAvatar.glance)."""
+        for m in self._mirrors:
+            m.glance(dx, dy, hold)
         try:
             if self._avatar is not None:
                 self._avatar.glance(dx, dy, hold)
@@ -164,6 +175,10 @@ class HudCanvas(QWidget):
         timeline, not swapped in. A paragraph is one schedule; the mouth stops
         falling into a gap at every chunk boundary and having to climb back out.
         """
+        if self._mirrors and frames:
+            frames = list(frames)             # handed on to each mirror, so it must be a list
+            for m in self._mirrors:
+                m.push_visemes(frames, hop, at)
         try:
             if not frames:
                 return
@@ -207,6 +222,8 @@ class HudCanvas(QWidget):
             lv = 0.0
         elif lv > 1.0:
             lv = 1.0
+        for m in self._mirrors:
+            m.set_audio_level(lv)
         if lv > self._live_amp:
             self._live_amp = lv
 
@@ -302,6 +319,8 @@ class HudCanvas(QWidget):
     def _step(self):
         self._tick += 1
         now = time.time()
+        for m in self._mirrors:               # keeps stepping while the window is hidden
+            m.state, m.speaking, m.muted = self.state, self.speaking, self.muted
 
         # ── Live audio reactivity ────────────────────────────────────────────
         # A viseme schedule, if one is playing, gives both the level and the

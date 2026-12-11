@@ -258,6 +258,17 @@ class JarvisUI:
     def write_log(self, text: str):
         self._win._log_sig.emit(text)
 
+    def set_interface_mode(self, mode: str) -> None:
+        """Thread-safe: 'compact' (the face and the latest conversation), 'full', or
+        'toggle'. The compact view declines, and says why in the log, while the
+        screen is locked, a video is playing or the set-up is unfinished."""
+        self._win._mode_sig.emit(str(mode or ""))
+
+    @property
+    def interface_mode(self) -> str:
+        """'full' or 'compact' - which window is on screen."""
+        return str(getattr(self._win, "_ui_mode", "full"))
+
     def wait_for_api_key(self):
         while not self._win._ready:
             time.sleep(0.1)

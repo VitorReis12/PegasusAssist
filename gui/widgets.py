@@ -118,6 +118,9 @@ class LogWidget(QTextEdit):
     in the speaker's colour."""
 
     _sig = pyqtSignal(str)
+    # Every line, once, on the Qt thread, as it was written. The compact window
+    # listens here, so it sees exactly what this log sees.
+    line_added = pyqtSignal(str)
     # The short all-caps prefixes the app itself writes, shown as the label.
     _TAGS = {"sys": "SYS", "err": "ERR", "file": "FILE", "quiz": "QUIZ"}
 
@@ -154,6 +157,7 @@ class LogWidget(QTextEdit):
         self._sig.emit(text)
 
     def _enqueue(self, text: str):
+        self.line_added.emit(text)
         self._queue.append(text)
         if not self._typing:
             self._next()
@@ -1165,6 +1169,15 @@ def paint_icon(p: QPainter, kind: str, r: QRectF, col: QColor) -> None:
                                 (cx - s * 0.5, cy + k * s, cx - s * 0.8, cy + k * s),
                                 (cx + s * 0.5, cy + k * s, cx + s * 0.8, cy + k * s)):
                 p.drawLine(QLineF(a, b, c2, d))
+    elif kind == "compact":
+        p.drawRoundedRect(QRectF(cx - s * 0.8, cy - s * 0.65, s * 1.6, s * 1.3), 2, 2)
+        p.setBrush(QBrush(col))
+        p.drawRect(QRectF(cx + s * 0.05, cy + s * 0.0, s * 0.55, s * 0.4))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+    elif kind == "pin":
+        p.drawEllipse(QPointF(cx, cy - s * 0.3), s * 0.38, s * 0.38)
+        p.drawLine(QLineF(cx - s * 0.55, cy + s * 0.1, cx + s * 0.55, cy + s * 0.1))
+        p.drawLine(QLineF(cx, cy + s * 0.1, cx, cy + s * 0.85))
     elif kind == "sound":
         p.drawPolygon(QPolygonF([QPointF(cx - s * 0.8, cy - s * 0.3), QPointF(cx - s * 0.4, cy - s * 0.3),
                                  QPointF(cx, cy - s * 0.7), QPointF(cx, cy + s * 0.7),

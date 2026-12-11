@@ -627,7 +627,41 @@ def save_file():
 
 def press_enter():   pyautogui.press("enter")
 def press_escape():  pyautogui.press("escape")
-def press_key(key: str): pyautogui.press(key)
+_CHORD_FIX = {"windows": "win", "super": "win", "start": "win", "control": "ctrl",
+              "ctl": "ctrl", "return": "enter", "escape": "esc"}
+
+
+def press_key(key: str) -> str | None:
+    """Press one key OR a chord such as 'ctrl+win+shift+b'.
+
+    This used to be pyautogui.press(key). press() takes ONE key name, so a chord
+    string is not a key: pyautogui skips an unknown name without a word, nothing
+    was sent, and the caller still reported success.
+
+    Returns None when the keys were sent, otherwise the reason they were not."""
+    parts = [p for p in re.split(r"[+\s]+", str(key or "")) if p.strip()]
+    if not parts:
+        return "no key was given"
+    try:
+        from core import screenact
+    except Exception:
+        screenact = None
+    if screenact is not None:
+        # The keys go to the window in front. If that is the assistant itself,
+        # bring forward the window the user was working in first.
+        if screenact._self_has_keyboard() and screenact.step_aside():
+            time.sleep(0.35)
+        act = screenact.press("+".join(parts))
+        return None if act.ok else (act.error or "the keys could not be delivered")
+    fixed = [_CHORD_FIX.get(p.strip().lower(), p.strip().lower()) for p in parts]
+    bad = [k for k in fixed if k not in pyautogui.KEYBOARD_KEYS]
+    if bad:
+        return f"unknown key name(s): {bad}"
+    if len(fixed) == 1:
+        pyautogui.press(fixed[0])
+    else:
+        pyautogui.hotkey(*fixed, interval=0.05)
+    return None
 
 def type_text(text: str, press_enter_after: bool = False):
     if not text:
@@ -1108,7 +1142,10 @@ def computer_settings(
                                   "no key was given to press", wanted=action)
         times = max(1, min(20, _number(params.get("times")) or 1))
         for _ in range(times):
-            press_key(key)
+            why = press_key(key)
+            if why:
+                return outcome.failed("computer_settings", why,
+                                      wanted=action, key=key)
         return outcome.done("computer_settings", wanted=action, key=key,
                             times=times if times > 1 else None)
 

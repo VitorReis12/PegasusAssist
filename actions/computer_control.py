@@ -206,16 +206,55 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
     return f"Clicked at current position [{button}]"
 
 
-def _hotkey(*keys) -> str:
+_KEY_FIX = {
+    "windows": "winleft", "win": "winleft", "super": "winleft", "start": "winleft",
+    "control": "ctrl", "ctl": "ctrl", "return": "enter", "escape": "esc",
+}
+
+
+def _send_keys(combo: str, app_name: str = "") -> str:
+    """Send a key or chord. screenact.press does it the way a real keyboard
+    does (scan codes, modifiers first, reverse release) and refuses, saying
+    why, when the assistant's own window holds the keyboard. Anything it
+    reports is returned as-is, so a refused chord is never shown as success."""
+    parts = [p for p in re.split(r"[+\s]+", str(combo or "")) if p.strip()]
+    if not parts:
+        return "No keys given"
+    try:
+        from core import screenact
+    except Exception:
+        screenact = None
+    if screenact is not None:
+        # Keys go to whichever window is in front. While the user talks to the
+        # assistant that is very often the assistant itself, so a shortcut like
+        # Ctrl+Alt+J lands on the wrong program. Bring the right window forward
+        # first: the one named in app_name, else the window used before this one.
+        if app_name:
+            focus = screenact.focus_app(app_name)
+            if not focus.ok:
+                return f"Hotkey FAILED: could not bring '{app_name}' to the front ({focus.error})"
+            time.sleep(0.3)
+        elif screenact._self_has_keyboard():
+            if screenact.step_aside():
+                time.sleep(0.35)
+        act = screenact.press("+".join(parts))
+        return f"Hotkey: {act.target}" if act.ok else f"Hotkey FAILED: {act.error}"
+    # Fallback: plain pyautogui, with names it actually knows.
     _require_pyautogui()
-    pyautogui.hotkey(*keys)
-    return f"Hotkey: {'+'.join(keys)}"
+    fixed = [_KEY_FIX.get(p.strip().lower(), p.strip().lower()) for p in parts]
+    bad = [k for k in fixed if k not in pyautogui.KEYBOARD_KEYS]
+    if bad:
+        return f"Hotkey FAILED: unknown key(s) {bad}"
+    pyautogui.hotkey(*fixed, interval=0.05)
+    return f"Hotkey: {'+'.join(fixed)}"
+
+
+def _hotkey(*keys) -> str:
+    return _send_keys("+".join(str(k) for k in keys))
 
 
 def _press(key: str) -> str:
-    _require_pyautogui()
-    pyautogui.press(key)
-    return f"Pressed: {key}"
+    return _send_keys(key)
 
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:
@@ -460,50 +499,83 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
     )
 
 
+def _vision_find(description: str) -> tuple[int, int] | None:
+    """Ask the model where it is, in the space the model actually answers in.
+
+    Gemini's spatial output is a box normalised to 0-1000 as
+    [ymin, xmin, ymax, xmax], NOT pixels and NOT x,y. The old prompt asked for
+    "x,y" pixels and a regex took the first two numbers it found, so the answer
+    was in one space and the click in another. Here the box is requested,
+    validated and converted: 0-1000 -> image pixels -> logical mouse units
+    (screenview.capture gives the image-pixels-per-mouse-unit factor and the
+    monitor origin, so scaling and multi-monitor are both handled)."""
+    from google.genai import types as gtypes
+    from core import gemini, screenview
+
+    image, monitor, px = screenview.capture()
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+
+    prompt = (
+        "Find the single UI element described as: '" + description + "'. "
+        "Look at colour, shape, text and position. Reply with ONLY valid JSON: "
+        '{"found": true, "box_2d": [ymin, xmin, ymax, xmax]} '
+        "with coordinates normalised to 0-1000 over the whole image. "
+        'If it is not visible reply {"found": false}.'
+    )
+    response = gemini.call(
+        [gtypes.Part.from_bytes(data=buf.getvalue(), mime_type="image/png"), prompt],
+        tier=gemini.SMART, timeout_ms=30_000,
+    )
+    if response is None:
+        return None
+    text = (response.text or "").strip()
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return None
+    data = json.loads(m.group(0))
+    if not data.get("found"):
+        return None
+    box = data.get("box_2d")
+    if not (isinstance(box, (list, tuple)) and len(box) == 4):
+        return None
+    ymin, xmin, ymax, xmax = (float(v) for v in box)
+    if not (0 <= xmin < xmax <= 1000 and 0 <= ymin < ymax <= 1000):
+        print(f"[ComputerControl] ⚠️ screen_find: box out of range {box}")
+        return None
+    x_img = (xmin + xmax) / 2000.0 * image.width
+    y_img = (ymin + ymax) / 2000.0 * image.height
+    x = int(round(monitor["left"] + x_img / px))
+    y = int(round(monitor["top"] + y_img / px))
+    print(f"[ComputerControl] screen_find '{description}': box={box} -> ({x}, {y}) "
+          f"[image {image.width}x{image.height}, scale {px:.2f}, "
+          f"monitor origin {monitor['left']},{monitor['top']}]")
+    return x, y
+
+
 def _screen_find(description: str) -> tuple[int, int] | None:
-    api_key = _get_api_key()
-    if not api_key:
+    # 1) the accessibility tree knows the exact rectangle of a labelled control.
+    #    It cannot see "the green button", so a colour description just misses.
+    try:
+        from core import screenview
+        view = screenview.look(allow_ocr=False)
+        el = view.first(description, interactable_only=True)
+        if el is not None and el.enabled and el.width >= 2 and el.height >= 2:
+            print(f"[ComputerControl] screen_find '{description}': UIA {el.label}")
+            return el.center
+    except Exception as e:
+        print(f"[ComputerControl] ⚠️ UIA lookup failed: {e}")
+
+    # 2) vision
+    if not _get_api_key():
         print("[ComputerControl] ⚠️ No API key for screen_find")
         return None
-
     try:
-        from google import genai
-        from google.genai import types as gtypes
-
-        _require_pyautogui()
-        w, h  = pyautogui.size()
-        img   = pyautogui.screenshot()
-        buf   = io.BytesIO()
-        img.save(buf, format="PNG")
-        image_bytes = buf.getvalue()
-
-        prompt = (
-            f"This is a screenshot of a {w}×{h} pixel screen. "
-            f"Locate the UI element described as: '{description}'. "
-            f"Reply with ONLY the center coordinates as: x,y "
-            f"If the element is not visible, reply: NOT_FOUND"
-        )
-
-        from core import gemini
-        response = gemini.call(
-            [gtypes.Part.from_bytes(data=image_bytes, mime_type="image/png"), prompt],
-            tier=gemini.FAST, timeout_ms=20_000,
-        )
-        if response is None:
-            return None
-
-        text = (response.text or "").strip()
-        if "NOT_FOUND" in text.upper():
-            return None
-
-        match = re.search(r"(\d+)\s*,\s*(\d+)", text)
-        if match:
-            return int(match.group(1)), int(match.group(2))
-
+        return _vision_find(description)
     except Exception as e:
         print(f"[ComputerControl] ⚠️ screen_find failed: {e}")
+        return None
 
-    return None
 
 def computer_control(
     parameters: dict,
@@ -599,7 +671,7 @@ def computer_control(
         if action == "hotkey":
             raw  = params.get("keys", "")
             keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
-            return _hotkey(*keys)
+            return _send_keys("+".join(str(k) for k in keys), params.get("app_name", ""))
 
         if action == "press":
             return _press(params.get("key", "enter"))
@@ -626,11 +698,24 @@ def computer_control(
         if action == "screen_click":
             desc   = params.get("description", "")
             coords = _screen_find(desc)
-            if coords:
+            if not coords:
+                return f"Element not found on screen: '{desc}'"
+            try:
+                from core import screenact, screenview
+                before = screenview.look(allow_ocr=False)
+                act = screenact.click(screenact.Point(coords[0], coords[1],
+                                                      origin="vision", label=desc))
+                if not act.ok:
+                    return f"Click FAILED: {act.error}"
+                after = screenview.wait_stable(timeout_s=2.5)
+                if screenview.changed(before, after):
+                    return f"Clicked '{desc}' at {coords}; the screen changed afterwards"
+                return (f"Clicked '{desc}' at {coords}, but the screen did NOT change - "
+                        f"the click may have missed. Look again before repeating it.")
+            except Exception:
                 time.sleep(0.2)
                 _click(x=coords[0], y=coords[1])
-                return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
+                return f"Clicked '{desc}' at {coords} (not verified)"
 
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
@@ -707,6 +792,9 @@ TOOL = {
             "app_name": {
                 "type": "STRING",
                 "description": (
+                    "For hotkey: the program that must receive the keys (it is "
+                    "brought to the front first); leave empty to use the window "
+                    "the user was working in. "
                     "For close_app: the application to close, named as the "
                     "user said it. Any application running on the machine "
                     "works - there is no fixed list. Never leave this empty."
@@ -734,7 +822,7 @@ TOOL = {
             },
             "keys": {
                 "type": "STRING",
-                "description": "Key combination e.g. 'ctrl+c'"
+                "description": "Key combination joined by +, e.g. 'ctrl+c' or 'ctrl+win+shift+b'. Use 'win' for the Windows key."
             },
             "key": {
                 "type": "STRING",

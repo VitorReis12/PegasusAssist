@@ -59,7 +59,22 @@ PRESETS: dict[str, str] = {
     "OpenRouter":           "https://openrouter.ai/api/v1",
     "Together":             "https://api.together.xyz/v1",
     "Cerebras":             "https://api.cerebras.ai/v1",
+    "NVIDIA NIM":           "https://integrate.api.nvidia.com/v1",
     "MiniMax":              "https://api.minimax.io/v1",
+    
+    # Zhipu's GLM models, on the international (Z.ai) and the mainland China
+    # (BigModel) platforms. Different accounts and keys; the same protocol. The
+    # path is /v4 rather than /v1, which _normalise leaves alone because it only
+    # appends /v1 when there is no path at all. A Z.ai "coding plan" key uses a
+    # different path (/api/coding/paas/v4) — pick "Something else" and type it.
+    "Z.ai (GLM)":           "https://api.z.ai/api/paas/v4",
+    "Zhipu BigModel":       "https://open.bigmodel.cn/api/paas/v4",
+    # Both of these are the vendors' own OpenAI-compatibility layers, not their
+    # native APIs. Anthropic describes theirs as meant for trying Claude out:
+    # no prompt caching, no returned thinking. Fine for a second opinion or a
+    # side call; use a native adapter if Claude ever has to be the main engine.
+    "Anthropic":            "https://api.anthropic.com/v1",
+    "Gemini (OpenAI API)":  "https://generativelanguage.googleapis.com/v1beta/openai",
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -139,9 +154,21 @@ CATALOG = (
     {"id": "mistral",    "label": "Mistral",
      "note": "cloud · needs a key", "local": False,
      "values": {"base_url": PRESETS["Mistral"], **_CLOUD}},
+    {"id": "anthropic",  "label": "Claude (Anthropic)",
+     "note": "cloud · needs a key · compatibility endpoint", "local": False,
+     "values": {"base_url": PRESETS["Anthropic"], **_CLOUD}},
+    {"id": "gemini",     "label": "Gemini (as a provider)",
+     "note": "cloud · needs a key · for side calls and second opinions", "local": False,
+     "values": {"base_url": PRESETS["Gemini (OpenAI API)"], **_CLOUD}},
     {"id": "xai",        "label": "xAI (Grok)",
      "note": "cloud · needs a key", "local": False,
      "values": {"base_url": PRESETS["xAI"], **_CLOUD}},
+    {"id": "zai",        "label": "GLM (Z.ai)",
+     "note": "cloud · needs a key", "local": False,
+     "values": {"base_url": PRESETS["Z.ai (GLM)"], **_CLOUD}},
+    {"id": "bigmodel",   "label": "GLM (BigModel, China)",
+     "note": "cloud · needs a key · open.bigmodel.cn", "local": False,
+     "values": {"base_url": PRESETS["Zhipu BigModel"], **_CLOUD}},
     {"id": "openrouter", "label": "OpenRouter",
      "note": "cloud · many models behind one key", "local": False,
      "values": {"base_url": PRESETS["OpenRouter"], **_CLOUD}},
@@ -151,6 +178,12 @@ CATALOG = (
     {"id": "cerebras",   "label": "Cerebras",
      "note": "cloud · needs a key", "local": False,
      "values": {"base_url": PRESETS["Cerebras"], **_CLOUD}},
+    {"id": "nvidia",     "label": "NVIDIA NIM",
+     "note": "cloud · needs a key · many models, free credits", "local": False,
+     "values": {"base_url": PRESETS["NVIDIA NIM"], **_CLOUD}},
+    {"id": "nemotron",   "label": "Nemotron (NVIDIA)",
+     "note": "cloud · needs a key · NVIDIA NIM", "local": False,
+     "values": {"base_url": PRESETS["NVIDIA NIM"], **_CLOUD}},
     {"id": "custom",     "label": "Something else",
      "note": "type the address yourself", "local": None,
      "values": {}},
@@ -662,7 +695,7 @@ PROVIDER = {
     "id": "openai_compat",
     "kind": "llm",
     "label": "OpenAI-compatible",
-    "hint": "Ollama · LM Studio · llama.cpp · vLLM · Groq · DeepSeek · OpenRouter · OpenAI · MiniMax",
+    "hint": "Ollama · LM Studio · llama.cpp · vLLM · Groq · DeepSeek · OpenRouter · OpenAI · MiniMax · GLM",
     # httpx ships with google-genai, so this is always true — checked anyway,
     # because a provider must never raise during discovery.
     "requires": ("httpx",),

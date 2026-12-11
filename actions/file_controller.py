@@ -490,33 +490,93 @@ def find_files(name: str = "", extension: str = "",
         return f"Search error: {e}"
 
 
+# "What is taking up my disk?" is a question about a whole drive, and the home
+# folder fence below (_SAFE_ROOTS) answered it with "Access denied: C:\\".
+# The fence is right for everything that CHANGES something. For a read-only
+# listing of names and sizes on a local disk it only gets in the way, so this
+# one action is allowed onto fixed local drives and nothing else is.
+_SKIP_AT_DRIVE_ROOT = {
+    "windows", "$recycle.bin", "system volume information", "program files",
+    "program files (x86)", "programdata", "recovery", "msocache", "config.msi",
+    "$windows.~bt", "$windows.~ws",
+}
+_SCAN_SECONDS = 20.0     # a voice turn must not hang on a million files
+
+
+def _is_fixed_drive_path(target: Path) -> bool:
+    """A path on a local fixed disk (not a network share, USB or optical drive)."""
+    if _OS != "Windows":
+        return False
+    try:
+        import ctypes
+        drive = target.drive
+        if not drive or drive.startswith("\\\\"):
+            return False
+        return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 3   # DRIVE_FIXED
+    except Exception:
+        return False
+
+
+def _is_link(p: str) -> bool:
+    """Symlinks and junctions loop back on themselves (C:\\Users\\All Users)."""
+    try:
+        if os.path.islink(p):
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        return bool(isjunction and isjunction(p))
+    except Exception:
+        return True
+
+
 def get_largest_files(path: str = "downloads", count: int = 10) -> str:
-    count = min(count, 50)  # maksimum 50
+    import heapq
+    import time as _time
+
+    count = max(1, min(int(count), 50))
     try:
         search_path = _resolve_path(path)
-        if not _is_safe_path(search_path):
-            return f"Access denied: {search_path}"
+        if not (_is_safe_path(search_path) or _is_fixed_drive_path(search_path)):
+            return (f"Access denied: {search_path}. This tool only works inside the "
+                    f"user's own folder ({Path.home()}) and on local disks.")
         if not search_path.exists():
             return f"Path not found: {path}"
 
-        files = []
-        for item in search_path.rglob("*"):
-            if item.is_file():
+        at_drive_root = search_path == Path(search_path.anchor)
+        deadline = _time.monotonic() + _SCAN_SECONDS
+        top: list[tuple[int, str]] = []          # a heap: only `count` entries are kept
+        partial = False
+        seen = 0
+
+        for dirpath, dirs, names in os.walk(search_path, onerror=lambda e: None):
+            if _time.monotonic() > deadline:
+                partial = True
+                break
+            if at_drive_root and Path(dirpath) == search_path:
+                dirs[:] = [d for d in dirs if d.lower() not in _SKIP_AT_DRIVE_ROOT]
+            dirs[:] = [d for d in dirs if not _is_link(os.path.join(dirpath, d))]
+            for n in names:
+                full = os.path.join(dirpath, n)
                 try:
-                    files.append((item.stat().st_size, item))
+                    size = os.lstat(full).st_size
                 except Exception:
                     continue
-
-        files.sort(reverse=True)
-        top = files[:count]
+                seen += 1
+                if len(top) < count:
+                    heapq.heappush(top, (size, full))
+                elif size > top[0][0]:
+                    heapq.heapreplace(top, (size, full))
 
         if not top:
             return "No files found."
 
-        lines = [f"Top {len(top)} largest files in {search_path.name}/:"]
-        for size, f in top:
-            lines.append(f"  {_format_size(size):>10}  {f.name}  ({f.parent})")
-
+        lines = [f"Top {len(top)} largest files in {search_path}:"]
+        for size, full in sorted(top, reverse=True):
+            p = Path(full)
+            lines.append(f"  {_format_size(size):>10}  {p.name}  ({p.parent})")
+        lines.append(f"({seen:,} files looked at"
+                     + (f"; the scan stopped after {_SCAN_SECONDS:.0f} s, so this is the "
+                        f"largest of the part it reached" if partial else "")
+                     + (", system folders skipped" if at_drive_root else "") + ".)")
         return "\n".join(lines)
 
     except Exception as e:

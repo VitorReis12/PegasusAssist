@@ -121,6 +121,7 @@ class MainWindow(QMainWindow):
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
+    _mode_sig       = pyqtSignal(str)        # 'compact' | 'full' | 'toggle', from any thread
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -417,7 +418,7 @@ class MainWindow(QMainWindow):
         self._reconfig_sig.connect(self._show_setup)
         self._camera_sig.connect(self._show_camera_frame)
         self._confirm_sig.connect(self._show_confirm_banner)
-        self._confirm_hide_sig.connect(self._hide_confirm_banner)
+        self._confirm_hide_sig.connect(self._confirm_hidden)
         self._cam_stream_sig.connect(self._on_cam_stream)
         self._cam_frame_sig.connect(self._on_cam_frame)
         self._wake_btns_sig.connect(self._refresh_wake_btns)
@@ -432,7 +433,9 @@ class MainWindow(QMainWindow):
         self._quiz_sig.connect(self._show_quiz)
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
+        self._mode_sig.connect(self._on_mode_request)
         self._cam_stop = threading.Event()
+        self._build_compact()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
         self._cam_preview = _CameraPreview(self.centralWidget())
@@ -480,6 +483,7 @@ class MainWindow(QMainWindow):
     # --- Live camera stream in HUD area ------------------------------------
     def _on_cam_stream(self, start: bool) -> None:
         if start:
+            self._ensure_full()
             self._hud_cam_stack.setCurrentIndex(1)
         else:
             self._hud_cam_stack.setCurrentIndex(0)
@@ -551,6 +555,7 @@ class MainWindow(QMainWindow):
             self._log.append_log("SYS: Video playback is not available in this Qt "
                            "install.")
             return
+        self._ensure_full()
         # A video and the live camera cannot share the centre of the HUD.
         self._cam_stop.set()
 
@@ -594,6 +599,7 @@ class MainWindow(QMainWindow):
         stop command and the camera interlock all work on a picture already,
         because they were never about video.
         """
+        self._ensure_full()
         pixmap = QPixmap(path)
         if pixmap.isNull():
             self._log.append_log(
@@ -1152,6 +1158,108 @@ class MainWindow(QMainWindow):
             self._log.append_log("SYS: Desktop shortcut created.")
         except Exception as e:
             self._log.append_log(f"ERR: Shortcut failed — {e}")
+
+    # ── the compact interface (gui/compact.py) ───────────────────────────────
+    def _build_compact(self) -> None:
+        from gui.compact import CompactWindow
+        self._ui_mode = "full"            # what is on screen: "full" | "compact"
+        self._compact_return = False      # went full only because something needed it
+        self._compact = CompactWindow(
+            self._assistant_name.upper(), self._log._split,
+            face_path=self._face_path, main_hud=self.hud,
+            on_interrupt=self._do_interrupt, on_mute=self._toggle_mute)
+        self._compact.expand_requested.connect(self.leave_compact)
+        self._log.line_added.connect(self._compact.feed)
+        sc = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
+        sc.activated.connect(self.enter_compact)
+        QTimer.singleShot(1500, self._restore_interface_mode)
+
+    def _compact_blocked(self) -> str:
+        """Why the small window cannot be shown right now, or '' if it can."""
+        if not self._ready:
+            return "finish the set-up first"
+        try:
+            from core import inputlock
+            if inputlock.held():
+                return "the screen is locked"
+        except Exception:
+            pass
+        if self._hud_cam_stack.currentIndex() != 0:
+            return "close the video, picture or camera first"
+        return ""
+
+    def enter_compact(self, *_a) -> bool:
+        """Swap this window for the small one. False if it cannot be done now."""
+        if self._ui_mode == "compact":
+            return True
+        why = self._compact_blocked()
+        if why:
+            self._log.append_log(f"SYS: The compact view is not available — {why}.")
+            return False
+        self._compact_return = False
+        self._compact.show_compact(near=self)
+        self.hide()
+        self._ui_mode = "compact"
+        self._remember_mode("compact")
+        return True
+
+    def leave_compact(self, remember: bool = True) -> None:
+        """Bring the full window back."""
+        if self._ui_mode != "compact":
+            return
+        if remember is not False:
+            self._compact_return = False
+        self._compact.hide_compact()
+        self._ui_mode = "full"
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        if remember is not False:
+            self._remember_mode("full")
+
+    def _ensure_full(self) -> None:
+        """Something only this window can show (a confirmation, the set-up, a quiz,
+        a video) is about to appear. Come back, and go small again afterwards."""
+        if self._ui_mode == "compact":
+            self._compact_return = True
+            self.leave_compact(remember=False)
+
+    def _return_to_compact(self) -> None:
+        if self._compact_return:
+            self._compact_return = False
+            QTimer.singleShot(300, self.enter_compact)
+
+    def _confirm_hidden(self) -> None:
+        self._hide_confirm_banner()
+        self._return_to_compact()
+
+    def _on_mode_request(self, mode: str) -> None:
+        mode = str(mode or "").strip().lower()
+        if mode == "toggle":
+            mode = "full" if self._ui_mode == "compact" else "compact"
+        if mode == "compact":
+            self.enter_compact()
+        elif mode == "full":
+            self.leave_compact()
+
+    @staticmethod
+    def _remember_mode(mode: str) -> None:
+        try:
+            from memory.config_manager import update_config
+            update_config(ui_mode=mode)
+        except Exception:
+            pass
+
+    def _restore_interface_mode(self) -> None:
+        try:
+            from memory.config_manager import load_api_keys
+            if str(load_api_keys().get("ui_mode") or "") == "compact":
+                self.enter_compact()
+        except Exception:
+            pass
 
     def _toggle_fullscreen(self):
         if self.isFullScreen():
@@ -2081,6 +2189,7 @@ class MainWindow(QMainWindow):
 
     def _show_review(self, title: str, summary: str, findings, unclear):
         """Slot — Qt main thread. Lays a document review into the content panel."""
+        self._ensure_full()
         e = self._esc
         parts = [f'<div style="color:{C.TEXT}; font-family:{DISPLAY_CSS}; font-size:13px;">']
 
@@ -2206,6 +2315,7 @@ class MainWindow(QMainWindow):
         """Slot — Qt main thread. Puts a fresh quiz on the board."""
         if not questions:
             return
+        self._ensure_full()
         self._quiz = {
             "topic": topic or "",
             "questions": list(questions),
@@ -2385,6 +2495,9 @@ class MainWindow(QMainWindow):
         self._fs_btn = dock.add_button(DockButton("expand", "SCREEN"))
         self._fs_btn.setToolTip("Fullscreen  [F11]")
         self._fs_btn.clicked.connect(self._toggle_fullscreen)
+        b = dock.add_button(DockButton("compact", "COMPACT"))
+        b.setToolTip("Compact view — the face and the latest conversation  [Ctrl+Shift+M]")
+        b.clicked.connect(self.enter_compact)
         dock.finish()
         self._status_strip = dock
         dock.set_right("F4 MUTE  ·  F11 FULLSCREEN  ·  ESC INTERRUPT")
@@ -2934,6 +3047,7 @@ class MainWindow(QMainWindow):
         self._title_lbl.setToolTip(self._subtitle(display))
         self._log._ai_name_lc = self._assistant_name.lower()
         self.hud._assistant_name = display
+        self._compact.set_name(display)
 
         color_changed = False
         if ui_color:
@@ -3091,6 +3205,7 @@ class MainWindow(QMainWindow):
     # ── Irreversible-action confirmation ─────────────────────────────────────
 
     def _show_confirm_banner(self, title: str, detail: str):
+        self._ensure_full()
         self._hide_confirm_banner()
         ov = ConfirmBanner(title, detail, parent=self.centralWidget())
         ov.answered.connect(self._on_confirm_answered)
@@ -3114,6 +3229,7 @@ class MainWindow(QMainWindow):
             resolve(bool(accepted))
         except Exception as e:
             self._log.append_log(f"ERR: Confirmation failed — {e}")
+        self._return_to_compact()
 
     def _open_plugin_manager(self):
         plugins = self.get_plugins() if self.get_plugins else []
@@ -3213,6 +3329,7 @@ class MainWindow(QMainWindow):
                     or str(providers.get("mode") or "").lower() == "pipeline")
 
     def _show_setup(self):
+        self._ensure_full()
         ov = SetupOverlay(self.centralWidget())
         ov.done.connect(self._on_setup_done)
         self._show_popup(ov, 460, 440)
